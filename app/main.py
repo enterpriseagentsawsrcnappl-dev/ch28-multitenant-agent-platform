@@ -26,8 +26,7 @@ app = FastAPI(
     title="Multi-Tenant Agent Platform (ch28)",
     version="0.1.0",
     description="Three business units share one agent platform. Each tenant has its own partition, quota "
-                "and cost tags; a token from one tenant cannot read another tenant's data. "
-                "PRD: PRD-CH28-MULTITENANT-AGENT-PLATFORM.",
+                "and cost tags; a token from one tenant cannot read another tenant's data.",
 )
 
 

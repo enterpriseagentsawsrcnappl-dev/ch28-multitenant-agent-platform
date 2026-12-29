@@ -4,9 +4,110 @@ A small platform where three business units (Retail, Finance Operations, Logisti
 service. Each tenant has its own data partition, its own request quota and its own cost tags. A token
 issued to one tenant cannot read another tenant's data, and an agent cannot change its tenant.
 
-PRD: [PRD-CH28-MULTITENANT-AGENT-PLATFORM](../../../PRDs/PRD-CH28-MULTITENANT-AGENT-PLATFORM.md)
-
 All data is synthetic. Demo passwords are local-only values for the compose stack, not credentials.
+
+## Architecture and flow diagrams
+
+### Architecture
+
+Full description: [docs/architecture.md](docs/architecture.md)
+
+```mermaid
+flowchart LR
+    CL["Client with Bearer token"] --> API["FastAPI app (app/main.py)"]
+    MC["MCP client with token argument"] --> MCP["FastMCP server (app/mcp_server.py)"]
+    API --> TL["Tools (app/tools.py): identity, tenants, quotas, documents, cost"]
+    MCP --> TL
+    API --> AG["TenantAssistant (app/agent.py)"]
+    MCP --> AG
+    AG --> TL
+    AG --> AM["AnswerModel (app/llm.py)"]
+    AM -.-> BM["BedrockModel, optional Amazon Bedrock"]
+    TL --> IDN["Local identity stand-in for Amazon Cognito (HMAC tokens, PBKDF2)"]
+    TL --> QT["In-app sliding-window quota stand-in for API Gateway usage plans"]
+    TL --> ST["Store partitioned by tenant ID (app/store.py)"]
+    ST --> PG[("PostgreSQL records, stand-in for Amazon DynamoDB partitions")]
+```
+
+### Request flow
+
+Full description: [docs/request-flow.md](docs/request-flow.md)
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as FastAPI (app/main.py)
+    participant TL as Tools (app/tools.py)
+    participant AG as TenantAssistant (app/agent.py)
+    participant AM as AnswerModel (app/llm.py)
+    participant ST as Store (app/store.py)
+    C->>API: POST /v1/agents/agent_id/messages with Bearer token
+    API->>TL: verify_token gives Claims with tenant and role
+    API->>AG: handle(claims, agent_id, message)
+    AG->>TL: tenant_mentions(message) checked against own tenant
+    AG->>TL: get_agent in own tenant partition
+    AG->>TL: check_quota sliding window
+    TL->>ST: read and update quota window
+    alt over quota
+        TL-->>API: QuotaExceededError
+        API-->>C: 429 with Retry-After
+    else within quota
+        AG->>TL: search_documents in own partition
+        TL->>ST: list tenant document records
+        AG->>AM: answer(message, passages)
+        AG->>TL: mask_sensitive(answer)
+        AG->>TL: record_usage (usage event and tag ledger)
+        TL->>ST: write usage and ledger records
+        AG-->>API: Reply with citations and quota
+        API-->>C: 200 ReplyOut JSON
+    end
+```
+
+### Agentic flow
+
+Full description: [docs/agentic-flow.md](docs/agentic-flow.md)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Verified: token verified, tenant fixed
+    Verified --> Denied: platform user with no tenant
+    Verified --> Refused: message names another tenant
+    Verified --> AgentLookup: tenant partition
+    AgentLookup --> NotFound: agent not in own partition
+    AgentLookup --> QuotaCheck: agent found
+    QuotaCheck --> Throttled: over quota, 429
+    QuotaCheck --> Retrieved: within quota, search own documents
+    Retrieved --> Answered: answer, mask, record usage
+    Denied --> [*]
+    Refused --> [*]
+    NotFound --> [*]
+    Throttled --> [*]
+    Answered --> [*]
+```
+
+### MCP and agent invocations
+
+Full description: [docs/mcp-agent-invocations.md](docs/mcp-agent-invocations.md)
+
+```mermaid
+sequenceDiagram
+    participant C as MCP client
+    participant M as FastMCP (app/mcp_server.py)
+    participant TL as Tools (app/tools.py)
+    participant AG as TenantAssistant (app/agent.py)
+    participant ST as Store (app/store.py)
+    C->>M: tool agent.ask(token, agent_id, message)
+    M->>TL: verify_token(token) gives Claims
+    M->>AG: handle(claims, agent_id, message)
+    AG->>TL: same policy checks as REST: cross-tenant refusal, agent lookup, quota
+    AG-->>M: Reply with answer, refused flag, reason, trace
+    M-->>C: answer, refused, reason, trace
+    C->>M: tool cost.report(token, tenant_id)
+    M->>TL: verify_token(token) gives Claims
+    M->>TL: cost_report(store, caller, tenant_id)
+    TL->>ST: read usage and ledger records
+    M-->>C: cost rows for the tenants the role allows
+```
 
 ## Architecture
 
@@ -20,7 +121,7 @@ client --Bearer token--> FastAPI (app/main.py)          MCP client --token arg--
                                   documents (search and add, always inside the caller's partition)
                                   cost      (usage events + tag ledger, cost_report)
                               |
-                       app/agent.py  TenantAssistant: plain loop, no LangGraph (no approval gate in the PRD)
+                       app/agent.py  TenantAssistant: plain loop, no LangGraph (no approval gate in the design)
                               |
                        app/store.py  partition = tenant ID (MemoryStore in tests, PostgresStore in compose)
 ```
@@ -93,9 +194,9 @@ Result on the final code: **57 passed**, **94% line coverage** of `app/`. The ex
 
 Test files: `test_tools.py` (identity, quotas, cost, tenants, masking), `test_agent.py` (agent decision paths),
 `test_api.py` (status codes, envelope, OpenAPI, quota 429), `test_mcp.py` (tool list and calls),
-`test_acceptance.py` (PRD acceptance criteria, named after the criterion).
+`test_acceptance.py` (acceptance criteria, named after the criterion).
 
-PRD acceptance criteria covered offline:
+Acceptance criteria covered offline:
 - `test_cross_tenant_read_attempts_return_no_data_in_100_percent_of_tests`
 - `test_tenant_over_quota_is_throttled_within_one_minute` (fake clock)
 - `test_cost_report_matches_tag_totals_within_one_percent`
@@ -126,6 +227,6 @@ Not called by the unit tests, and not verified on AWS:
 - **Amazon API Gateway** (usage plans, throttling): replaced by an in-app sliding-window quota. The quota is per process, so it is not shared between replicas.
 - **Amazon Bedrock** (`BedrockModel`): written, not exercised. Requires AWS credentials and `TENANT_MODEL_PROVIDER=bedrock`.
 - **Encryption in transit and at rest**: not configured in the compose stack.
-- **PRD Week 2 items**: AWS infrastructure as code, dashboards, runbook, and running the acceptance tests in an AWS account. Not done.
+- **Follow-up items**: AWS infrastructure as code, dashboards, runbook, and running the acceptance tests in an AWS account. Not done.
 - **Load**: the quota criterion was checked with a fake clock and a few local requests, not under load.
 - Production readiness is not claimed.
